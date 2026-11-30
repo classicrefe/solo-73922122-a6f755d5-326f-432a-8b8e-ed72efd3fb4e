@@ -6,6 +6,12 @@ export type Attrs = {
   disabled?: boolean;
   type?: string;
   ariaLabel?: string;
+  value?: string;
+  min?: string;
+  max?: string;
+  step?: string;
+  selected?: boolean;
+  placeholder?: string;
 };
 
 export type Child = Node | string | null | undefined | false | Child[];
@@ -36,10 +42,31 @@ export function h<K extends keyof HTMLElementTagNameMap>(
     // 所有按钮显式声明为普通按钮，避免默认 submit 行为吞掉点击
     el.type = attrs.type === 'submit' ? 'submit' : 'button';
   }
-  if (attrs.disabled !== undefined && el instanceof HTMLButtonElement) {
+  if (
+    attrs.disabled !== undefined &&
+    (el instanceof HTMLButtonElement ||
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLSelectElement)
+  ) {
     el.disabled = attrs.disabled;
   }
   if (attrs.ariaLabel) el.setAttribute('aria-label', attrs.ariaLabel);
+  if (
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLSelectElement ||
+    el instanceof HTMLOptionElement
+  ) {
+    if (attrs.value !== undefined) el.value = attrs.value;
+    if (el instanceof HTMLInputElement) {
+      if (attrs.min !== undefined) el.min = attrs.min;
+      if (attrs.max !== undefined) el.max = attrs.max;
+      if (attrs.step !== undefined) el.step = attrs.step;
+      if (attrs.placeholder !== undefined) el.placeholder = attrs.placeholder;
+    }
+  }
+  if (attrs.selected !== undefined && el instanceof HTMLOptionElement) {
+    el.selected = attrs.selected;
+  }
   appendChildren(el, children);
   return el;
 }

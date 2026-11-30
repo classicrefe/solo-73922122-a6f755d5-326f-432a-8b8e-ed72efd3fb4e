@@ -1,5 +1,7 @@
 import { h, on, type Child } from './dom';
+import { sectionCard } from './layout';
 import { Store, type LoomState } from '../loom/store';
+import { renderReed, renderReedPlan } from './reedView';
 import {
   MAX_PICKS,
   MIN_PICKS,
@@ -38,13 +40,6 @@ function shaftPills(
   return wrap;
 }
 
-function sectionCard(title: string, intro: string, body: Child): HTMLElement {
-  return h('section', { class: 'card' },
-    h('h2', {}, title),
-    h('p', { class: 'intro' }, intro),
-    h('div', { class: 'card-body' }, body),
-  );
-}
 
 function renderPicks(store: Store, state: LoomState): HTMLElement {
   const pickRows = state.picks.map((mask, i) => {
@@ -369,7 +364,7 @@ export function mountApp(root: HTMLElement, store: Store): void {
         h('button', {
           class: 'btn btn-ghost',
           text: '全部重置',
-          title: '清空纹板、实绑、锁定与进度',
+          title: '清空纹板、实绑、锁定、进度与分筘录入',
         }),
         'click',
         () => {
@@ -386,6 +381,8 @@ export function mountApp(root: HTMLElement, store: Store): void {
       renderTreadles(store, state),
       renderGuide(store, state),
       renderPlan(store, state),
+      renderReed(store, state),
+      renderReedPlan(store, state),
       h('footer', { class: 'app-footer' },
         h('span', { class: 'muted small', text: '数据仅保存在本机浏览器（localStorage），不上传。' }),
       ),

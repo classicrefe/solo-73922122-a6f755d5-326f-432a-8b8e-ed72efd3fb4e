@@ -11,6 +11,20 @@ import {
   type RetieResult,
   type TieUp,
 } from './core';
+import {
+  MAX_BAND_THREADS,
+  MAX_BANDS,
+  MAX_DENT_THREADS,
+  MAX_DENTS,
+  MIN_BAND_THREADS,
+  MIN_DENT_THREADS,
+  MIN_DENTS,
+  createInitialReedState,
+  type ReedActual,
+  type ReedBand,
+  type ReedResult,
+  type ReedState,
+} from './reed';
 
 export interface LoomState {
   /** 每纬要求提起的综框掩码；始终等长于 pickCount，0 表示尚未选框（非法纹板） */
@@ -21,6 +35,8 @@ export interface LoomState {
   wovenCount: number;
   /** 最近一次计算出的改绑清单；null 表示当前没有可显示的清单 */
   plan: RetieResult | null;
+  /** 分筘单（筘齿排单）的录入与最近一次结果 */
+  reed: ReedState;
 }
 
 const STORAGE_KEY = 'four-shaft-loom-state-v1';
@@ -36,7 +52,43 @@ export function createInitialState(): LoomState {
     tieUp: { treadles },
     wovenCount: 0,
     plan: null,
+    reed: createInitialReedState(),
   };
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function loadReedState(parsed: unknown, fallback: ReedState): ReedState {
+  if (!parsed || typeof parsed !== 'object') return fallback;
+  const raw = parsed as Partial<ReedState>;
+  const dentCount = clampInt(raw.dentCount, MIN_DENTS, MAX_DENTS, fallback.dentCount);
+
+  const bands: ReedBand[] = [];
+  if (Array.isArray(raw.bands)) {
+    for (const entry of raw.bands.slice(0, MAX_BANDS)) {
+      const b = entry as Partial<ReedBand> | null;
+      bands.push({
+        threads: clampInt(b?.threads, MIN_BAND_THREADS, MAX_BAND_THREADS, 1),
+        plannedEnd: clampInt(b?.plannedEnd, 1, dentCount, dentCount),
+      });
+    }
+  }
+
+  const actual = Array.from({ length: dentCount }, (_, dent): ReedActual | null => {
+    const entry = Array.isArray(raw.actual) ? raw.actual[dent] : null;
+    if (!entry || typeof entry !== 'object') return null;
+    const a = entry as Partial<ReedActual>;
+    return {
+      band: clampInt(a.band, 1, MAX_BANDS, 1),
+      count: clampInt(a.count, MIN_DENT_THREADS, MAX_DENT_THREADS, 1),
+    };
+  });
+
+  return { dentCount, bands, actual, plan: null };
 }
 
 export function loadState(): LoomState {
@@ -76,6 +128,7 @@ export function loadState(): LoomState {
       tieUp: { treadles },
       wovenCount,
       plan: null, // 持久化不保存清单，刷新后要求显式重算
+      reed: loadReedState(parsed.reed, fallback.reed),
     };
   } catch {
     return fallback;
@@ -84,8 +137,9 @@ export function loadState(): LoomState {
 
 function saveState(state: LoomState): void {
   try {
-    const { plan: _plan, ...persisted } = state;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
+    const { plan: _plan, reed, ...persisted } = state;
+    const { plan: _reedPlan, ...reedPersisted } = reed;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...persisted, reed: reedPersisted }));
   } catch {
     // 隐私模式等场景下持久化失败不影响功能
   }
@@ -101,10 +155,115 @@ export type Action =
   | { type: 'resetProgress' }
   | { type: 'setPlan'; plan: RetieResult }
   | { type: 'dismissPlan' }
+  | { type: 'setDentCount'; count: number }
+  | { type: 'setBandCount'; count: number }
+  | { type: 'setBandThreads'; band: number; threads: number }
+  | { type: 'setBandPlannedEnd'; band: number; plannedEnd: number }
+  | { type: 'setDentActual'; dent: number; band: number; count: number }
+  | { type: 'clearDentActual'; dent: number }
+  | { type: 'setReedPlan'; plan: ReedResult }
+  | { type: 'dismissReedPlan' }
+  | { type: 'resetReed' }
   | { type: 'resetAll' };
+
+/** 分筘录入任一变化都要撤下旧单：只更新 reed，并把 plan 置空。 */
+function withReed(state: LoomState, next: ReedState): LoomState {
+  return { ...state, reed: { ...next, plan: null } };
+}
+
+function clampDentCount(count: number): number {
+  return clampInt(count, MIN_DENTS, MAX_DENTS, MIN_DENTS);
+}
+
+function clampBandThreads(threads: number): number {
+  return clampInt(threads, MIN_BAND_THREADS, MAX_BAND_THREADS, MIN_BAND_THREADS);
+}
+
+function clampDentThreads(count: number): number {
+  return clampInt(count, MIN_DENT_THREADS, MAX_DENT_THREADS, MIN_DENT_THREADS);
+}
+
+function reedReducer(state: LoomState, action: Action): LoomState {
+  const reed = state.reed;
+  switch (action.type) {
+    case 'setDentCount': {
+      const count = clampDentCount(action.count);
+      const actual = Array.from({ length: count }, (_, dent) => reed.actual[dent] ?? null);
+      const bands = reed.bands.map((b) => ({
+        ...b,
+        plannedEnd: Math.min(b.plannedEnd, count),
+      }));
+      return withReed(state, { ...reed, dentCount: count, actual, bands });
+    }
+    case 'setBandCount': {
+      const count = clampInt(action.count, 0, Math.min(MAX_BANDS, reed.dentCount), 0);
+      let bands = reed.bands.slice(0, count);
+      while (bands.length < count) {
+        bands = [
+          ...bands,
+          {
+            threads: 1,
+            plannedEnd: Math.min(reed.dentCount, bands.length + 1),
+          },
+        ];
+      }
+      const keptBands = bands.length;
+      const actual = reed.actual.map((a) =>
+        a && a.band > keptBands ? null : a,
+      );
+      return withReed(state, { ...reed, bands, actual });
+    }
+    case 'setBandThreads': {
+      if (action.band < 0 || action.band >= reed.bands.length) return state;
+      const bands = reed.bands.map((b, i) =>
+        i === action.band ? { ...b, threads: clampBandThreads(action.threads) } : b,
+      );
+      return withReed(state, { ...reed, bands });
+    }
+    case 'setBandPlannedEnd': {
+      if (action.band < 0 || action.band >= reed.bands.length) return state;
+      const plannedEnd = clampInt(action.plannedEnd, 1, reed.dentCount, 1);
+      const bands = reed.bands.map((b, i) =>
+        i === action.band ? { ...b, plannedEnd } : b,
+      );
+      return withReed(state, { ...reed, bands });
+    }
+    case 'setDentActual': {
+      if (action.dent < 0 || action.dent >= reed.dentCount) return state;
+      if (action.band < 1 || action.band > reed.bands.length) return state;
+      const actual = reed.actual.slice();
+      actual[action.dent] = { band: action.band, count: clampDentThreads(action.count) };
+      return withReed(state, { ...reed, actual });
+    }
+    case 'clearDentActual': {
+      if (action.dent < 0 || action.dent >= reed.dentCount) return state;
+      const actual = reed.actual.slice();
+      actual[action.dent] = null;
+      return withReed(state, { ...reed, actual });
+    }
+    case 'setReedPlan':
+      return { ...state, reed: { ...reed, plan: action.plan } };
+    case 'dismissReedPlan':
+      return { ...state, reed: { ...reed, plan: null } };
+    case 'resetReed':
+      return { ...state, reed: createInitialReedState() };
+    default:
+      return state;
+  }
+}
 
 export function reducer(state: LoomState, action: Action): LoomState {
   switch (action.type) {
+    case 'setDentCount':
+    case 'setBandCount':
+    case 'setBandThreads':
+    case 'setBandPlannedEnd':
+    case 'setDentActual':
+    case 'clearDentActual':
+    case 'setReedPlan':
+    case 'dismissReedPlan':
+    case 'resetReed':
+      return reedReducer(state, action);
     case 'setPickCount': {
       const count = Math.min(
         MAX_PICKS,
